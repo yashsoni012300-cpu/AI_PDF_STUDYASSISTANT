@@ -1,6 +1,21 @@
 [theme]
 primaryColor = "#2563EB"
 backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F1F5F9"
+secondaryBackgroundColor = "#F8FAFC"
 textColor = "#0F172A"
-font = "sans serif"
+borderColor = "#E2E8F0"
+baseRadius = "8px"
+paddingTop = "1.5rem"
+paddingBottom = "2rem"
+font = "sans-serif"
+
+[theme.sidebar]
+backgroundColor = "#F1F5F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#E2E8F0"
+paddingTop = "1rem"
+paddingBottom = "1rem"
+
+[browser]
+gatherUsageStats = false

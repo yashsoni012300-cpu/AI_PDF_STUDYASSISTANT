@@ -1,7 +1,10 @@
 """AI-Powered PDF Question Answering System & Educational Study Assistant (Streamlit App)."""
 from __future__ import annotations
 
+import io
 import os
+import uuid
+
 import matplotlib.pyplot as plt
 import pandas as pd
 import plotly.express as px
@@ -16,6 +19,7 @@ from qa_engine import (
     extract_text_from_pdf,
     generate_answer,
     generate_study_materials,
+    get_ollama_models,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -23,77 +27,16 @@ DEFAULT_PDF_PATH = os.path.join(BASE_DIR, "sample_pdfs", "AI_Study_Guide.pdf")
 DATASET_PATH = os.path.join(BASE_DIR, "dataset", "study_qa_dataset.csv")
 
 st.set_page_config(
-    page_title="AI PDF Q&A & Study Assistant",
-    page_icon="🎓",
+    page_title="PDF Q&A & Study Assistant",
+    page_icon=":material/school:",
     layout="wide",
     initial_sidebar_state="expanded",
-)
-
-# Custom CSS for clean, modern academic GenAI UI
-st.markdown(
-    """
-    <style>
-    .hero-banner {
-        background: linear-gradient(135deg, #1E3A8A 0%, #2563EB 55%, #0EA5E9 100%);
-        padding: 1.4rem 1.8rem;
-        border-radius: 14px;
-        color: #FFFFFF;
-        margin-bottom: 1.2rem;
-        box-shadow: 0 6px 20px rgba(37, 99, 235, 0.18);
-    }
-    .hero-banner h1 {
-        margin: 0;
-        font-size: 1.85rem;
-        font-weight: 700;
-        letter-spacing: -0.02em;
-        color: #FFFFFF;
-    }
-    .hero-banner p {
-        margin: 0.35rem 0 0 0;
-        font-size: 0.98rem;
-        color: #E0F2FE;
-    }
-    .answer-card {
-        background: #F8FAFC;
-        border-left: 5px solid #2563EB;
-        padding: 1.15rem 1.3rem;
-        border-radius: 10px;
-        margin: 0.75rem 0;
-        border-top: 1px solid #E2E8F0;
-        border-right: 1px solid #E2E8F0;
-        border-bottom: 1px solid #E2E8F0;
-        color: #0F172A;
-    }
-    .citation-pill {
-        display: inline-block;
-        background: #DBEAFE;
-        color: #1E40AF;
-        padding: 0.22rem 0.65rem;
-        border-radius: 999px;
-        font-size: 0.82rem;
-        font-weight: 600;
-        margin-right: 0.4rem;
-        margin-top: 0.35rem;
-    }
-    .flashcard-box {
-        background: #FFFFFF;
-        border: 1px solid #CBD5E1;
-        border-top: 4px solid #0EA5E9;
-        border-radius: 10px;
-        padding: 1rem 1.15rem;
-        margin-bottom: 0.75rem;
-        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
-        color: #0F172A;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
 )
 
 
 @st.cache_data(show_spinner=False)
 def load_dataset() -> pd.DataFrame:
-    """Load the structured Study QA dataset CSV."""
+    """Load the structured Study QA benchmark dataset CSV."""
     if os.path.exists(DATASET_PATH):
         return pd.read_csv(DATASET_PATH)
     return pd.DataFrame()
@@ -106,8 +49,6 @@ def build_index_from_files(
     overlap: int,
 ) -> tuple[LocalRAGIndex, list[DocumentChunk], dict[str, int]]:
     """Extract PDF pages, chunk text, and construct a LocalRAGIndex."""
-    import io
-
     all_chunks: list[DocumentChunk] = []
     page_counts: dict[str, int] = {}
 
@@ -116,41 +57,41 @@ def build_index_from_files(
         page_counts[name] = len(pages)
         all_chunks.extend(chunk_pages(pages, name, chunk_size=chunk_size, overlap=overlap))
 
-    index = LocalRAGIndex(all_chunks)
-    return index, all_chunks, page_counts
+    return LocalRAGIndex(all_chunks), all_chunks, page_counts
 
 
 def init_session_state() -> None:
     """Initialize Streamlit session state variables."""
-    if "qa_history" not in st.session_state:
-        st.session_state.qa_history = []
-    if "demo_seeded" not in st.session_state:
-        st.session_state.demo_seeded = False
-    if "quiz_submitted" not in st.session_state:
-        st.session_state.quiz_submitted = False
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+
+
+def clear_chat() -> None:
+    """Reset chat history."""
+    st.session_state.messages = []
 
 
 def render_sidebar() -> dict:
-    """Render sidebar controls and return configuration dictionary."""
+    """Render a clean, minimal sidebar for PDF upload and AI engine selection."""
     with st.sidebar:
-        st.header("⚙️ Configuration")
+        st.header("PDF & AI settings", icon=":material/settings:")
 
-        st.subheader("1. PDF Document Source")
         uploaded_files = st.file_uploader(
-            "Upload PDF textbook, notes, or paper",
+            "Upload your PDF",
             type=["pdf"],
             accept_multiple_files=True,
-            help="Upload one or more PDF files to ask questions and generate study tools.",
-        )
-        use_sample_pdf = st.checkbox(
-            "Include Built-in AI Study Guide PDF",
-            value=(not uploaded_files),
-            help="Loads the included 6-page AI/ML/GenAI Study Guide PDF for instant testing.",
+            help="Upload notes, textbooks, or research papers. Your uploaded PDFs are answered directly.",
         )
 
-        st.subheader("2. AI Answer Engine")
+        # Automatically switch away from the sample PDF once the user uploads their own PDF
+        use_sample_pdf = st.toggle(
+            "Use sample AI Study Guide",
+            value=(not bool(uploaded_files)),
+            help="Turn on to explore with the built-in 6-page AI Study Guide PDF.",
+        )
+
         engine_mode = st.selectbox(
-            "Select GenAI Mode",
+            "Answer engine",
             [
                 "Smart Local RAG (Offline)",
                 "Local LLM (Ollama)",
@@ -158,21 +99,37 @@ def render_sidebar() -> dict:
             ],
             index=0,
         )
+
         ollama_model = "llama3.2"
         cloud_provider = "Gemini"
         api_key = ""
 
         if engine_mode == "Local LLM (Ollama)":
-            ollama_model = st.text_input("Ollama Model Name", value="llama3.2")
-            st.caption("Requires local Ollama service running; falls back cleanly to Local RAG if offline.")
+            available_models = get_ollama_models()
+            if available_models:
+                ollama_model = st.selectbox("Ollama model", available_models)
+            else:
+                ollama_model = st.text_input("Ollama model name", value="llama3.2")
+                st.caption("Ollama service not detected locally; will fall back to Smart Local RAG.")
         elif engine_mode == "Cloud API (Gemini / OpenAI)":
-            cloud_provider = st.radio("Provider", ["Gemini", "OpenAI"], horizontal=True)
-            api_key = st.text_input("API Key", type="password", placeholder="Paste API key (optional)")
+            cloud_provider = st.segmented_control(
+                "Provider",
+                ["Gemini", "OpenAI"],
+                default="Gemini",
+            ) or "Gemini"
+            api_key = st.text_input("API key", type="password", placeholder="Paste your API key")
 
-        st.subheader("3. Retrieval Tuning")
-        top_k = st.slider("Top-K Source Chunks", min_value=2, max_value=6, value=3)
-        chunk_size = st.slider("Chunk Size (words)", min_value=80, max_value=200, value=120, step=20)
-        overlap = st.slider("Chunk Overlap (words)", min_value=15, max_value=60, value=30, step=5)
+        with st.expander("Retrieval settings", icon=":material/tune:"):
+            top_k = st.slider("Source passages (Top-K)", min_value=2, max_value=6, value=4)
+            chunk_size = st.slider("Passage size (words)", min_value=80, max_value=200, value=120, step=20)
+            overlap = st.slider("Passage overlap (words)", min_value=15, max_value=60, value=30, step=5)
+
+        st.button(
+            "New chat",
+            icon=":material/edit_square:",
+            width="stretch",
+            on_click=clear_chat,
+        )
 
     return {
         "uploaded_files": uploaded_files,
@@ -187,215 +144,193 @@ def render_sidebar() -> dict:
     }
 
 
-def render_qa_tab(index: LocalRAGIndex, chunks: list[DocumentChunk], cfg: dict) -> None:
-    """Render the interactive PDF Question Answering interface."""
-    st.subheader("💬 Ask Questions from Your PDF")
+def _render_assistant_message(msg: dict) -> None:
+    """Render an assistant reply with grounded citations and optional source excerpts."""
+    st.markdown(msg["content"])
 
-    sample_questions = [
-        "What is Retrieval-Augmented Generation (RAG) and why is it used for PDF Q&A?",
-        "Explain the relationship between Gradient Descent and Backpropagation.",
-        "How does TF-IDF work in NLP and document retrieval?",
-        "What is the main difference between Supervised and Unsupervised Learning?",
-    ]
+    if points := msg.get("key_points"):
+        for pt in points:
+            st.markdown(f"- {pt}")
 
-    st.caption("Quick sample prompts:")
-    cols = st.columns(2)
-    selected_sample = None
-    for idx, q in enumerate(sample_questions):
-        if cols[idx % 2].button(f"✨ {q}", key=f"sample_q_{idx}", use_container_width=True):
-            selected_sample = q
+    if citations := msg.get("citations"):
+        badges = " ".join(f":blue-badge[{src} • Page {pg}]" for src, pg in citations)
+        st.markdown(badges)
 
-    with st.form("qa_form", clear_on_submit=False):
-        user_query = st.text_input(
-            "Enter your question:",
-            value=selected_sample or "",
-            placeholder="e.g., How does self-attention in Transformers improve over RNNs?",
+    if sources := msg.get("sources"):
+        conf = msg.get("confidence", 0.0)
+        engine = msg.get("engine", "Smart Local RAG")
+        with st.expander(f"View source excerpts (Confidence: {conf}%)", icon=":material/menu_book:"):
+            st.caption(f"Answered with: {engine}")
+            for rank, item in enumerate(sources, start=1):
+                st.markdown(
+                    f"**#{rank} — {item['source']} (Page {item['page']})** · Relevance `{item['score']:.2f}`"
+                )
+                st.caption(item["text"])
+
+
+def render_qa_view(
+    index: LocalRAGIndex,
+    chunks: list[DocumentChunk],
+    page_counts: dict[str, int],
+    cfg: dict,
+) -> None:
+    """Render a clean ChatGPT/NotebookLM-style PDF Q&A workspace."""
+    if not chunks:
+        st.info(
+            "Upload a PDF in the sidebar or turn on **Use sample AI Study Guide** to start asking questions.",
+            title="No PDF loaded yet",
+            icon=":material/upload_file:",
         )
-        submitted = st.form_submit_button("Ask AI Assistant 🚀", type="primary")
+        return
 
-    active_query = selected_sample if selected_sample else (user_query if submitted else "")
+    loaded_summary = ", ".join(f"{name} ({pg} pages)" for name, pg in page_counts.items())
+    st.caption(f":green-badge[Ready] Loaded: {loaded_summary} · {len(chunks)} searchable passages")
 
-    # Seed one real initial example on first load so the dashboard is immediately informative
-    if not st.session_state.demo_seeded and chunks and not active_query:
-        active_query = sample_questions[0]
-        st.session_state.demo_seeded = True
+    suggestions = {
+        ":blue[:material/summarize:] Summarize this PDF": "Summarize this PDF",
+        ":green[:material/help:] What is RAG?": "What is Retrieval-Augmented Generation (RAG) and why is it used?",
+        ":violet[:material/neurology:] Explain Backpropagation": "Explain the relationship between Gradient Descent and Backpropagation.",
+        ":orange[:material/find_in_page:] What is on page 4?": "What is covered on page 4?",
+    }
 
-    if active_query and chunks:
-        results = index.retrieve(active_query, top_k=cfg["top_k"])
+    # Replay chat history cleanly
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            if msg["role"] == "user":
+                st.markdown(msg["content"])
+            else:
+                _render_assistant_message(msg)
+                st.feedback("thumbs", key=f"feedback_{msg['id']}")
+
+    prompt = st.chat_input("Ask any question about your PDF...")
+
+    # Show starter pills only before the first message
+    if not st.session_state.messages:
+        with st.container(border=True):
+            st.markdown("**Try a quick question or type your own below:**")
+            picked = st.pills(
+                "Starter questions",
+                list(suggestions.keys()),
+                label_visibility="collapsed",
+                key="starter_pills",
+            )
+            if picked:
+                prompt = suggestions[picked]
+
+    if prompt:
+        st.session_state.messages.append(
+            {"id": uuid.uuid4().hex, "role": "user", "content": prompt}
+        )
+        with st.chat_message("user"):
+            st.markdown(prompt)
+
+        results = index.retrieve(prompt, top_k=cfg["top_k"])
         ans = generate_answer(
-            active_query,
+            prompt,
             results,
             mode=cfg["engine_mode"],
             ollama_model=cfg["ollama_model"],
             cloud_provider=cfg["cloud_provider"],
             api_key=cfg["api_key"],
+            all_chunks=chunks,
         )
-        st.session_state.qa_history.insert(
-            0, {"query": active_query, "response": ans, "results": results}
-        )
-        st.session_state.qa_history = st.session_state.qa_history[:10]
 
+        assistant_msg = {
+            "id": uuid.uuid4().hex,
+            "role": "assistant",
+            "content": ans["answer"],
+            "key_points": ans["key_points"],
+            "citations": ans["citations"],
+            "confidence": ans["confidence"],
+            "engine": ans["engine"],
+            "sources": [
+                {
+                    "source": r.chunk.source_name,
+                    "page": r.chunk.page_number,
+                    "score": r.score,
+                    "text": r.chunk.text,
+                }
+                for r in results
+            ],
+        }
+        st.session_state.messages.append(assistant_msg)
+        st.rerun()
+
+
+def render_study_tools_view(chunks: list[DocumentChunk]) -> None:
+    """Render auto-generated summaries, active-recall flashcards, and practice quiz."""
+    st.subheader("Study tools from your PDF", icon=":material/school:")
     if not chunks:
-        st.info("Upload a PDF or enable the Built-in AI Study Guide PDF in the sidebar to begin.")
+        st.info("Load a PDF in the sidebar to generate summaries, flashcards, and a quiz.", icon=":material/info:")
         return
 
-    if st.session_state.qa_history:
-        latest = st.session_state.qa_history[0]
-        resp = latest["response"]
-        res_list = latest["results"]
-
-        st.markdown(f"**Question:** {latest['query']}")
-        citations_html = "".join(
-            f"<span class='citation-pill'>📄 {src} — Page {pg}</span>"
-            for src, pg in resp["citations"]
-        )
-        st.markdown(
-            f"""
-            <div class="answer-card">
-                <div style="font-size:0.82rem; color:#475569; margin-bottom:0.4rem;">
-                    <b>Engine:</b> {resp['engine']} &nbsp;|&nbsp;
-                    <b>Confidence:</b> {resp['confidence']}%
-                </div>
-                <div style="font-size:1.03rem; line-height:1.55;">{resp['answer']}</div>
-                <div style="margin-top:0.5rem;">{citations_html}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        if resp["key_points"]:
-            with st.expander("📌 Supporting Key Takeaways", expanded=True):
-                for pt in resp["key_points"]:
-                    st.markdown(f"- {pt}")
-
-        col_left, col_right = st.columns([1.15, 1])
-        with col_left:
-            st.markdown("#### 🔍 Retrieved Source Evidence")
-            for rank, item in enumerate(res_list, start=1):
-                with st.expander(
-                    f"#{rank} | {item.chunk.source_name} (Page {item.chunk.page_number}) "
-                    f"— Relevance: {item.score:.3f}",
-                    expanded=(rank == 1),
-                ):
-                    st.write(item.chunk.text)
-
-        with col_right:
-            if res_list:
-                st.markdown("#### 📈 Chunk Similarity Scores")
-                score_df = pd.DataFrame(
-                    [
-                        {
-                            "Chunk": f"P{r.chunk.page_number} ({r.chunk.chunk_id.split('_')[-1]})",
-                            "Similarity Score": r.score,
-                            "Page": f"Page {r.chunk.page_number}",
-                        }
-                        for r in res_list
-                    ]
-                )
-                fig = px.bar(
-                    score_df,
-                    x="Chunk",
-                    y="Similarity Score",
-                    color="Page",
-                    text="Similarity Score",
-                    title="Top-K Chunk Relevance",
-                    color_discrete_sequence=px.colors.qualitative.Set2,
-                )
-                fig.update_traces(texttemplate="%{text:.3f}", textposition="outside")
-                fig.update_layout(height=320, margin=dict(t=40, b=20, l=20, r=20))
-                st.plotly_chart(fig, use_container_width=True)
-
-        if len(st.session_state.qa_history) > 1:
-            with st.expander("🕘 Previous Q&A Session History"):
-                for item in st.session_state.qa_history[1:]:
-                    st.markdown(f"**Q:** {item['query']}")
-                    st.caption(
-                        f"A ({item['response']['confidence']}%): {item['response']['answer']}"
-                    )
-                    st.divider()
-
-
-def render_study_assistant_tab(chunks: list[DocumentChunk]) -> None:
-    """Render auto-generated summaries, active-recall flashcards, and interactive MCQs."""
-    st.subheader("🎓 AI Study Assistant: Summaries, Flashcards & Practice Quiz")
-    if not chunks:
-        st.info("Load a PDF in the sidebar to generate personalized study materials.")
-        return
-
-    num_items = st.slider("Number of study cards / quiz questions", 3, 8, 6)
+    num_items = st.slider("Number of study cards / questions", 3, 8, 6)
     materials = generate_study_materials(chunks, max_items=num_items)
 
-    subtab_sum, subtab_fc, subtab_quiz = st.tabs(
-        ["📝 Executive Summary", "🃏 Active-Recall Flashcards", "🧠 Practice Quiz (MCQs)"]
-    )
+    mode = st.segmented_control(
+        "Study mode",
+        ["Summary", "Flashcards", "Practice quiz"],
+        default="Summary",
+        label_visibility="collapsed",
+    ) or "Summary"
 
-    with subtab_sum:
-        st.markdown("### Key Document Highlights")
-        for bullet in materials["summary"]:
-            st.markdown(f"- {bullet}")
+    if mode == "Summary":
+        with st.container(border=True):
+            st.markdown("**Key highlights by page**")
+            for bullet in materials["summary"]:
+                st.markdown(f"- {bullet}")
 
-    with subtab_fc:
-        st.markdown("### Click to Reveal Study Flashcard Answers")
-        fc_cols = st.columns(2)
+    elif mode == "Flashcards":
+        cols = st.columns(2)
         for idx, card in enumerate(materials["flashcards"]):
-            with fc_cols[idx % 2]:
-                st.markdown(
-                    f"""
-                    <div class="flashcard-box">
-                        <b>Flashcard #{card['id']} • Page {card['page']}</b><br/>
-                        <span>{card['front']}</span>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                with st.expander("Reveal Answer"):
-                    st.write(card["back"])
+            with cols[idx % 2]:
+                with st.container(border=True):
+                    st.caption(f"Flashcard #{card['id']} · Page {card['page']}")
+                    st.markdown(f"**{card['front']}**")
+                    with st.expander("Reveal answer"):
+                        st.write(card["back"])
 
-    with subtab_quiz:
-        st.markdown("### Test Your Understanding")
+    else:
         quiz_items = materials["quiz"]
         if not quiz_items:
-            st.warning("Upload a longer multi-page PDF to generate multiple-choice questions.")
+            st.warning("Upload a multi-page PDF to generate multiple-choice questions.")
             return
 
         user_answers = {}
         for q in quiz_items:
-            user_answers[q["id"]] = st.radio(
-                f"Q{q['id']} (Page {q['page']}): {q['question']}",
-                q["options"],
-                index=None,
-                key=f"quiz_q_{q['id']}",
-            )
+            with st.container(border=True):
+                user_answers[q["id"]] = st.radio(
+                    f"Q{q['id']} (Page {q['page']}): {q['question']}",
+                    q["options"],
+                    index=None,
+                    key=f"quiz_q_{q['id']}",
+                )
 
-        if st.button("Grade Practice Quiz ✅", type="primary"):
+        if st.button("Check answers", type="primary", icon=":material/check_circle:"):
             correct_count = 0
             for q in quiz_items:
-                chosen = user_answers.get(q["id"])
-                if chosen == q["correct"]:
+                if user_answers.get(q["id"]) == q["correct"]:
                     correct_count += 1
-                    st.success(f"Q{q['id']}: Correct! (Reference: Page {q['page']})")
+                    st.success(f"Q{q['id']}: Correct! (Page {q['page']})")
                 else:
-                    st.error(
-                        f"Q{q['id']}: Review Page {q['page']}. Correct statement: {q['correct']}"
-                    )
+                    st.error(f"Q{q['id']}: Review Page {q['page']} — {q['correct']}")
             pct = round(100 * correct_count / len(quiz_items), 1)
-            st.metric("Final Quiz Score", f"{correct_count} / {len(quiz_items)}", f"{pct}%")
+            st.metric("Quiz score", f"{correct_count} / {len(quiz_items)}", f"{pct}%")
 
 
-def render_analytics_tab(df: pd.DataFrame, index: LocalRAGIndex) -> None:
-    """Render dataset exploration, Plotly/Matplotlib/Seaborn visualizations, and RAG evaluation."""
-    st.subheader("📊 Study Dataset Explorer & RAG Benchmark Analytics")
+def render_analytics_view(df: pd.DataFrame, index: LocalRAGIndex) -> None:
+    """Render dataset explorer, visualizations, and live RAG benchmark evaluation."""
+    st.subheader("Dataset explorer & benchmark analytics", icon=":material/analytics:")
     if df.empty:
         st.warning(f"Dataset file not found at `{DATASET_PATH}`.")
         return
 
-    # Filters
     fcol1, fcol2, fcol3 = st.columns([1.2, 1.2, 1.6])
     categories = ["All"] + sorted(df["category"].unique().tolist())
     difficulties = ["All"] + sorted(df["difficulty"].unique().tolist())
-    sel_cat = fcol1.selectbox("Filter by Category", categories)
-    sel_diff = fcol2.selectbox("Filter by Difficulty", difficulties)
-    search_kw = fcol3.text_input("Search Keyword / Topic", placeholder="e.g., transformer, tfidf")
+    sel_cat = fcol1.selectbox("Category", categories)
+    sel_diff = fcol2.selectbox("Difficulty", difficulties)
+    search_kw = fcol3.text_input("Search topic or keyword", placeholder="e.g., transformer, tfidf")
 
     filtered = df.copy()
     if sel_cat != "All":
@@ -410,12 +345,10 @@ def render_analytics_tab(df: pd.DataFrame, index: LocalRAGIndex) -> None:
         )
         filtered = filtered[mask]
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Filtered QA Rows", len(filtered))
-    m2.metric("AI/CS Categories", filtered["category"].nunique())
-    m3.metric("Source Pages", filtered["page_number"].nunique())
-    avg_words = round(filtered["context_passage"].str.split().str.len().mean(), 1) if len(filtered) else 0
-    m4.metric("Avg Passage Words", avg_words)
+    with st.container(horizontal=True):
+        st.metric("Questions shown", len(filtered), border=True)
+        st.metric("Subject categories", filtered["category"].nunique(), border=True)
+        st.metric("Source pages", filtered["page_number"].nunique(), border=True)
 
     c1, c2 = st.columns(2)
     with c1:
@@ -427,11 +360,15 @@ def render_analytics_tab(df: pd.DataFrame, index: LocalRAGIndex) -> None:
             y="Category",
             orientation="h",
             color="Category",
-            title="Questions by Subject Category (Plotly)",
+            title="Questions by category",
             text="Count",
         )
-        fig_cat.update_layout(showlegend=False, height=340)
-        st.plotly_chart(fig_cat, use_container_width=True)
+        fig_cat.update_layout(showlegend=False, height=330)
+        st.plotly_chart(
+            fig_cat,
+            width="stretch",
+            alt="Horizontal bar chart of study questions across AI and computer science categories.",
+        )
 
     with c2:
         diff_counts = filtered["difficulty"].value_counts().reset_index()
@@ -441,105 +378,90 @@ def render_analytics_tab(df: pd.DataFrame, index: LocalRAGIndex) -> None:
             names="Difficulty",
             values="Count",
             hole=0.45,
-            title="Difficulty Level Distribution (Plotly)",
-            color_discrete_sequence=px.colors.qualitative.Pastel,
+            title="Difficulty breakdown",
         )
-        fig_diff.update_layout(height=340)
-        st.plotly_chart(fig_diff, use_container_width=True)
+        fig_diff.update_layout(height=330)
+        st.plotly_chart(
+            fig_diff,
+            width="stretch",
+            alt="Donut chart showing Beginner, Intermediate, and Advanced question proportions.",
+        )
 
-    # Matplotlib + Seaborn statistical heatmap
-    st.markdown("#### 🎨 Category vs. Difficulty Coverage Heatmap (Seaborn & Matplotlib)")
+    st.markdown("**Category vs. difficulty coverage (Seaborn & Matplotlib)**")
     pivot = pd.crosstab(df["category"], df["difficulty"])
-    fig_mpl, ax = plt.subplots(figsize=(8.5, 3.2))
+    fig_mpl, ax = plt.subplots(figsize=(8.5, 3.0))
     sns.heatmap(pivot, annot=True, fmt="d", cmap="YlGnBu", linewidths=0.6, ax=ax)
-    ax.set_title("Study QA Benchmark Coverage Matrix")
-    ax.set_xlabel("Difficulty Level")
-    ax.set_ylabel("Subject Category")
+    ax.set_xlabel("Difficulty level")
+    ax.set_ylabel("Subject category")
     plt.tight_layout()
-    st.pyplot(fig_mpl)
+    st.pyplot(
+        fig_mpl,
+        alt="Heatmap showing question counts across 6 AI categories and 3 difficulty levels.",
+    )
     plt.close(fig_mpl)
 
-    # Live RAG Evaluation against Dataset
-    st.markdown("#### 🧪 Live RAG Benchmark Evaluation (Recall@K & Token F1)")
     if index.chunks:
+        st.markdown("**Live RAG retrieval evaluation on benchmark dataset**")
         eval_df = evaluate_on_dataset(df, index, top_k=3)
         hit_rate = round(100 * eval_df["page_hit_at_k"].mean(), 1)
         avg_sim = round(eval_df["similarity_score"].mean(), 3)
         avg_f1 = round(eval_df["token_f1"].mean(), 3)
 
-        e1, e2, e3 = st.columns(3)
-        e1.metric("Retrieval Hit Rate (Recall@3)", f"{hit_rate}%")
-        e2.metric("Mean Cosine Similarity", avg_sim)
-        e3.metric("Mean Answer Token F1", avg_f1)
+        with st.container(horizontal=True):
+            st.metric("Retrieval hit rate (Recall@3)", f"{hit_rate}%", border=True)
+            st.metric("Mean cosine similarity", avg_sim, border=True)
+            st.metric("Mean answer Token F1", avg_f1, border=True)
 
-        by_cat = (
-            eval_df.groupby("category", as_index=False)[["page_hit_at_k", "token_f1", "similarity_score"]]
-            .mean()
-            .round(3)
-        )
-        by_cat["Recall@3 (%)"] = (by_cat["page_hit_at_k"] * 100).round(1)
-        fig_eval = px.bar(
-            by_cat,
-            x="category",
-            y=["token_f1", "similarity_score"],
-            barmode="group",
-            title="RAG Evaluation Scores by Category (Token F1 vs Cosine Similarity)",
-        )
-        fig_eval.update_layout(height=340, xaxis_title="Category", yaxis_title="Score (0–1)")
-        st.plotly_chart(fig_eval, use_container_width=True)
-
-    st.markdown("#### 📋 Structured Study QA Dataset (`dataset/study_qa_dataset.csv`)")
     st.dataframe(
         filtered[["id", "category", "topic", "difficulty", "page_number", "question", "ground_truth_answer"]],
-        use_container_width=True,
-        height=300,
+        width="stretch",
+        height=280,
+        alt="Filtered benchmark study questions and ground-truth answers.",
     )
     st.download_button(
-        "⬇️ Download Filtered Dataset (CSV)",
+        "Download filtered dataset (CSV)",
         data=filtered.to_csv(index=False).encode("utf-8"),
         file_name="filtered_study_qa_dataset.csv",
         mime="text/csv",
+        icon=":material/download:",
     )
 
 
-def render_submission_tab() -> None:
-    """Render architecture overview and mandatory submission checklist verification."""
-    st.subheader("ℹ️ Project Architecture & Submission Checklist")
+def render_checklist_view() -> None:
+    """Render project architecture overview and submission file verification."""
+    st.subheader("Project architecture & submission checklist", icon=":material/checklist:")
 
     st.markdown(
         """
-        ### System Workflow (RAG Pipeline)
-        1. **PDF Ingestion (`pypdf`)**: Extracts page-by-page text while preserving exact page numbers.
-        2. **Overlapping Chunking**: Splits long pages into 120-word sliding windows with 30-word overlap.
-        3. **Vector Indexing (`Scikit-learn TF-IDF`)**: Converts chunks and queries into n-gram TF-IDF vectors.
-        4. **Semantic Retrieval (`Cosine Similarity`)**: Ranks top-K chunks with domain-keyword overlap scoring.
-        5. **Grounded Synthesis / LLM**: Produces concise cited answers (Offline Smart RAG, Local Ollama, or Cloud API).
-        6. **Study Tools & Analytics**: Generates flashcards, MCQs, Plotly/Seaborn charts, and Recall@3 benchmarks.
+        1. **PDF parsing (`pypdf`)**: Extracts page-by-page text with exact page numbers.
+        2. **Overlapping chunking**: Splits pages into 120-word windows with 30-word overlap.
+        3. **Hybrid retrieval (`scikit-learn`)**: Combines word n-gram TF-IDF, character n-gram TF-IDF, and stemmed keyword overlap.
+        4. **Grounded synthesis**: Answers specific questions, broad summaries, or page-specific queries with page citations.
         """
     )
 
     required_files = [
-        ("1. Python Source Code (`app.py`)", os.path.join(BASE_DIR, "app.py")),
-        ("1b. Modular AI Engine (`qa_engine.py`)", os.path.join(BASE_DIR, "qa_engine.py")),
-        ("1c. Jupyter Notebook (`AI_PDF_QA_Notebook.ipynb`)", os.path.join(BASE_DIR, "AI_PDF_QA_Notebook.ipynb")),
-        ("2. Dataset File (`dataset/study_qa_dataset.csv`)", DATASET_PATH),
-        ("3. Requirements File (`requirements.txt`)", os.path.join(BASE_DIR, "requirements.txt")),
-        ("4. Project Report PDF (`Project_Report.pdf`)", os.path.join(BASE_DIR, "Project_Report.pdf")),
-        ("5. Sample Study Guide PDF (`sample_pdfs/AI_Study_Guide.pdf`)", DEFAULT_PDF_PATH),
+        ("Python web application (`app.py`)", os.path.join(BASE_DIR, "app.py")),
+        ("Modular RAG engine (`qa_engine.py`)", os.path.join(BASE_DIR, "qa_engine.py")),
+        ("Jupyter Notebook (`AI_PDF_QA_Notebook.ipynb`)", os.path.join(BASE_DIR, "AI_PDF_QA_Notebook.ipynb")),
+        ("Dataset file (`dataset/study_qa_dataset.csv`)", DATASET_PATH),
+        ("Requirements file (`requirements.txt`)", os.path.join(BASE_DIR, "requirements.txt")),
+        ("Project report (`Project_Report.pdf`)", os.path.join(BASE_DIR, "Project_Report.pdf")),
+        ("Sample PDF (`sample_pdfs/AI_Study_Guide.pdf`)", DEFAULT_PDF_PATH),
     ]
 
-    status_rows = []
-    for label, path in required_files:
-        exists = os.path.exists(path)
-        size_kb = round(os.path.getsize(path) / 1024, 1) if exists else 0.0
-        status_rows.append(
-            {
-                "Submission Deliverable": label,
-                "Status": "✅ Present" if exists else "⏳ Pending",
-                "Size (KB)": size_kb,
-            }
-        )
-    st.table(pd.DataFrame(status_rows))
+    status_rows = [
+        {
+            "Deliverable": label,
+            "Status": "Ready" if os.path.exists(path) else "Missing",
+            "Size (KB)": round(os.path.getsize(path) / 1024, 1) if os.path.exists(path) else 0.0,
+        }
+        for label, path in required_files
+    ]
+    st.table(
+        pd.DataFrame(status_rows),
+        alt="Verification table of mandatory AI project submission files.",
+    )
 
 
 def main() -> None:
@@ -547,15 +469,30 @@ def main() -> None:
     init_session_state()
     cfg = render_sidebar()
 
-    st.markdown(
-        """
-        <div class="hero-banner">
-            <h1>🎓 AI-Powered PDF Question Answering & Study Assistant</h1>
-            <p>Upload any PDF or explore the built-in AI Study Guide — ask grounded questions with page citations, generate flashcards & quizzes, and inspect RAG evaluation analytics.</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    st.title("PDF Q&A & Study Assistant", anchor=False)
+    st.caption("Upload any PDF or use the sample Study Guide to ask questions, generate flashcards, and view analytics.")
+
+    nav_options = [
+        ":material/chat: Ask PDF",
+        ":material/school: Study tools",
+        ":material/analytics: Dataset & charts",
+        ":material/checklist: Submission info",
+    ]
+    view_map = {
+        "qa": nav_options[0],
+        "study": nav_options[1],
+        "analytics": nav_options[2],
+        "checklist": nav_options[3],
+    }
+    requested_view = st.query_params.get("view", "qa")
+    default_nav = view_map.get(requested_view, nav_options[0])
+
+    active_nav = st.segmented_control(
+        "Section",
+        nav_options,
+        default=default_nav,
+        label_visibility="collapsed",
+    ) or nav_options[0]
 
     file_blobs: list[tuple[str, bytes]] = []
     if cfg["uploaded_files"]:
@@ -568,48 +505,16 @@ def main() -> None:
     index, chunks, page_counts = build_index_from_files(
         tuple(file_blobs), cfg["chunk_size"], cfg["overlap"]
     )
-
-    with st.sidebar:
-        st.divider()
-        st.subheader("📚 Indexed Knowledge Base")
-        total_words = sum(c.word_count for c in chunks)
-        st.metric("Loaded PDFs", len(page_counts))
-        st.metric("Total Pages", sum(page_counts.values()))
-        st.metric("Indexed Chunks", len(chunks))
-        st.caption(f"Total words indexed: **{total_words:,}**")
-
     df = load_dataset()
-    nav_options = [
-        "💬 PDF Q&A Chat",
-        "🎓 Study Assistant",
-        "📊 Dataset & Analytics",
-        "ℹ️ Project Checklist",
-    ]
-    view_map = {
-        "qa": nav_options[0],
-        "study": nav_options[1],
-        "analytics": nav_options[2],
-        "checklist": nav_options[3],
-    }
-    requested_view = st.query_params.get("view", "qa")
-    default_nav = view_map.get(requested_view, nav_options[0])
-    active_nav = st.radio(
-        "Navigation",
-        nav_options,
-        index=nav_options.index(default_nav),
-        horizontal=True,
-        label_visibility="collapsed",
-    )
-    st.divider()
 
     if active_nav == nav_options[0]:
-        render_qa_tab(index, chunks, cfg)
+        render_qa_view(index, chunks, page_counts, cfg)
     elif active_nav == nav_options[1]:
-        render_study_assistant_tab(chunks)
+        render_study_tools_view(chunks)
     elif active_nav == nav_options[2]:
-        render_analytics_tab(df, index)
+        render_analytics_view(df, index)
     else:
-        render_submission_tab()
+        render_checklist_view()
 
 
 if __name__ == "__main__":
